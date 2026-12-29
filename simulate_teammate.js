@@ -1,45 +1,41 @@
 const { RelayClient } = require('./src/main/relay_client');
+const Settings = require('./src/main/settings');
 const readline = require('readline');
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
 
-let cfg = {};
-try {
-  const cfgPath = path.join(os.homedir(), '.claude-duo', 'config.json');
-  if (fs.existsSync(cfgPath)) cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-} catch (e) {}
+const cfg = Settings.load();
+const acct = Settings.claudeAccountInfo();
 
-const ntfy = (cfg.channels_config && cfg.channels_config.ntfy) || {};
-const PEER_NAME = cfg.peer_name || 'Teammate';
-const LOCAL_NAME = cfg.user_name || 'You';
-const TOPIC = ntfy.topic || 'claude-duo-shared';
-const PASSPHRASE = cfg.e2ee_passphrase || 'claude-pro-shared-pass';
-const DEVICE_ID = `${PEER_NAME.toLowerCase()}-remote-pc-sim`;
+const PEER_NAME = process.argv[2] || 'Teammate';
+const LOCAL_NAME = cfg.userName || 'You';
+const TOPIC = cfg.topic || 'claude-duo-shared';
+const PASSPHRASE = cfg.passphrase || Settings.DEFAULT_PASSPHRASE;
+const SERVER = cfg.server || Settings.DEFAULT_SERVER;
+const DEVICE_ID = `${PEER_NAME.toLowerCase().replace(/[^a-z0-9]/g, '')}-sim-${Math.random().toString(36).slice(2, 6)}`;
 
 const client = new RelayClient({
   userName: PEER_NAME,
   passphrase: PASSPHRASE,
   topic: TOPIC,
-  deviceId: DEVICE_ID
+  relayUrl: SERVER,
+  deviceId: DEVICE_ID,
+  accountHash: acct.accountHash
 });
+
+const resetsAt = Math.floor(Date.now() / 1000) + 10800;
 
 let peerState = {
   fiveHourUsedPct: 42,
   fiveHourUpdatedAt: Date.now(),
-  fiveHourResetsAt: Math.floor(Date.now() / 1000) + 10800,
+  fiveHourResetsAt: resetsAt,
   sevenDayUsedPct: 28,
+  accountHash: acct.accountHash,
   local: {
     name: PEER_NAME,
     active: false,
-    sharePct: 30,
-    rollingQ: 180000
-  },
-  peer: {
-    name: LOCAL_NAME,
-    active: false,
-    sharePct: 70,
-    rollingQ: 420000
+    rollingQ: 180000,
+    tokens5h: 94000,
+    model: 'Sonnet 4.6',
+    window: { resetsAt, q: 180000, tokens: 94000 }
   },
   reservation: {
     holder: null,
@@ -52,17 +48,18 @@ function printMenu() {
   console.log('\n======================================================');
   console.log(`     CLAUDE-DUO TEAMMATE SIMULATOR (Node.js E2EE)`);
   console.log('======================================================');
-  console.log(`Simulating Teammate: ${PEER_NAME} (Remote PC)`);
+  console.log(`Simulating Teammate: ${PEER_NAME} (${DEVICE_ID})`);
   console.log(`Your Name in App:   ${LOCAL_NAME}`);
-  console.log(`Encrypted Topic:    ${TOPIC}`);
-  console.log('Budget:             ntfy.sh allows 250 msgs/day; send sparingly');
+  console.log(`Account Match Hash: ${acct.accountHash ? acct.accountHash.slice(0, 8) + '...' : 'NONE (not signed in)'}`);
+  console.log(`Server / Topic:     ${SERVER} / ${TOPIC}`);
   console.log('------------------------------------------------------');
-  console.log(`  1. Send Ping to ${LOCAL_NAME} (Shows Windows Toast)`);
-  console.log(`  2. Set ${PEER_NAME} ACTIVE (Card turns green "Prompting Now")`);
-  console.log(`  3. Set ${PEER_NAME} IDLE (Card returns to "Idle")`);
-  console.log(`  4. ${PEER_NAME} Reserves 20m Focus (Shows Focus Toast)`);
+  console.log(`  1. Send Ping to ${LOCAL_NAME}`);
+  console.log(`  2. Set ${PEER_NAME} ACTIVE`);
+  console.log(`  3. Set ${PEER_NAME} IDLE`);
+  console.log(`  4. ${PEER_NAME} Reserves 20m Focus`);
   console.log(`  5. ${PEER_NAME} Releases Focus`);
   console.log('  6. Simulate High Usage (Push 5h Limit to 88%)');
+  console.log('  7. Simulate Clean Offline (Leave)');
   console.log('  0. Exit');
   console.log('======================================================');
   process.stdout.write('Choose an option: ');
@@ -75,11 +72,10 @@ const rl = readline.createInterface({
 
 printMenu();
 
-rl.on('line', (line) => {
+rl.on('line', async (line) => {
   const choice = line.trim();
   switch (choice) {
     case '1': {
-      console.log(`\n[>] Sending ping from ${PEER_NAME} to ${LOCAL_NAME}...`);
       client.publishState({
         ...peerState,
         lastPing: {
@@ -88,57 +84,49 @@ rl.on('line', (line) => {
           ts: Date.now()
         }
       });
-      console.log('[OK] Ping sent! Check the Windows Toast on your screen.');
+      console.log('[OK] Ping sent.');
       break;
     }
     case '2': {
-      console.log(`\n[>] Setting ${PEER_NAME} to ACTIVE...`);
       peerState.local.active = true;
-      peerState.local.sharePct = 52;
+      peerState.local.lastActiveTime = Date.now();
       client.publishState(peerState);
-      console.log(`[OK] Updated! Check your Claude-Duo window: ${PEER_NAME}'s card should show 'Prompting Now'.`);
+      console.log(`[OK] ${PEER_NAME} set ACTIVE.`);
       break;
     }
     case '3': {
-      console.log(`\n[>] Setting ${PEER_NAME} to IDLE...`);
       peerState.local.active = false;
       client.publishState(peerState);
-      console.log(`[OK] Updated! Check your Claude-Duo window: ${PEER_NAME}'s card should show 'Idle'.`);
+      console.log(`[OK] ${PEER_NAME} set IDLE.`);
       break;
     }
     case '4': {
-      console.log(`\n[>] ${PEER_NAME} reserving 20m focus...`);
       const now = Date.now();
-      peerState.reservation = {
-        holder: PEER_NAME,
-        until: now + (20 * 60 * 1000),
-        setAt: now
-      };
+      peerState.reservation = { holder: PEER_NAME, until: now + (20 * 60 * 1000), setAt: now };
       client.publishState(peerState);
-      console.log('[OK] Reservation sent! Check your Claude-Duo window and Windows toast.');
+      console.log('[OK] Focus reservation sent.');
       break;
     }
     case '5': {
-      console.log(`\n[>] ${PEER_NAME} releasing focus...`);
-      peerState.reservation = {
-        holder: null,
-        until: null,
-        setAt: Date.now()
-      };
+      peerState.reservation = { holder: null, until: null, setAt: Date.now() };
       client.publishState(peerState);
-      console.log('[OK] Released! Check your Claude-Duo window.');
+      console.log('[OK] Focus released.');
       break;
     }
     case '6': {
-      console.log(`\n[>] Setting shared limit to 88% capacity with timestamp...`);
       peerState.fiveHourUsedPct = 88;
       peerState.fiveHourUpdatedAt = Date.now();
       client.publishState(peerState);
-      console.log('[OK] Quota updated to 88%! The capacity bar should turn red.');
+      console.log('[OK] Quota updated to 88%.');
+      break;
+    }
+    case '7': {
+      await client.publishLeave(peerState);
+      console.log('[OK] Sent offline leave notice.');
       break;
     }
     case '0': {
-      console.log('Exiting simulator.');
+      await client.publishLeave(peerState);
       process.exit(0);
       break;
     }
@@ -146,5 +134,5 @@ rl.on('line', (line) => {
       console.log('Invalid option.');
       break;
   }
-  setTimeout(printMenu, 500);
+  setTimeout(printMenu, 300);
 });

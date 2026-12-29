@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, powerMonitor } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -39,7 +39,7 @@ function setAutoStart(enabled) {
 }
 
 function showMainWindow() {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -47,41 +47,37 @@ function showMainWindow() {
   mainWindow.setAlwaysOnTop(cfg.app.always_on_top);
 }
 
-// Opening the shortcut while the app sits in the tray should bring the window back.
 app.on('second-instance', () => showMainWindow());
-
-// Windows AppUserModelID for stable, unthrottled notifications
 app.setAppUserModelId('com.claudeduo.app');
 
-// Settings come from ~/.claude-duo/config.json (see settings.js) and can be changed in the app.
 let cfg = Settings.load();
+let accountInfo = Settings.claudeAccountInfo();
 
 let mainWindow = null;
 let tray = null;
 const iconPath = path.join(__dirname, '..', '..', 'assets', 'icon.ico');
 const iconPng = path.join(__dirname, '..', '..', 'assets', 'icon.png');
 
-let quotaEngine = new QuotaEngine(cfg.userName, cfg.peerName);
+let quotaEngine = new QuotaEngine(cfg.userName || cfg.suggestedUserName || 'You', accountInfo.accountHash);
 let notifier = new NotificationManager(cfg.app);
-// Last ping this machine sent; it rides along in every published state and the peer dedupes by ts.
 let lastSentPing = null;
 
 let relayClient = new RelayClient({
-  userName: cfg.userName,
-  // Both machines must use the same passphrase. Without one in config.json the fallback keeps older
-  // builds compatible, but it is public in this source code.
+  userName: cfg.userName || cfg.suggestedUserName || 'User',
   passphrase: cfg.passphrase,
   topic: cfg.topic,
   relayUrl: cfg.server,
-  deviceId: os.hostname(),
+  deviceId: cfg.deviceId,
+  accountHash: accountInfo.accountHash,
   stateProvider: () => peerView(quotaEngine.getStateSummary())
 });
 
-// Sessions, titles and history stay on this PC; the peer only gets numeric totals and heatmap activity.
+// Sessions, titles and history stay on this PC; teammates only get numeric totals and heatmap activity.
 function peerView(s) {
-  const { sessions, byModel, periods, window, heatmap, ...rest } = s;
+  const { sessions, byModel, periods, window, heatmap, peers, ...rest } = s;
   return {
     ...rest,
+    accountHash: accountInfo.accountHash,
     lastPing: lastSentPing,
     heatmap: heatmap && heatmap.local ? { daily: heatmap.local.daily, hourly: heatmap.local.hourly } : null
   };
@@ -89,12 +85,45 @@ function peerView(s) {
 
 let statuslineReceiver = null;
 let transcriptWatcher = null;
+let updaterControl = null;
 let shownTrayHint = false;
 let hookInstalled = false;
+let shutdownNotified = false;
+let cleanupDone = false;
+
+async function gracefulCleanup() {
+  app.isQuitting = true;
+  if (!shutdownNotified) {
+    shutdownNotified = true;
+    try {
+      await Promise.race([
+        relayClient.publishLeave(peerView(quotaEngine.getStateSummary())),
+        new Promise(r => setTimeout(r, 700))
+      ]);
+    } catch (e) {}
+  }
+  try { relayClient.stopListening(); } catch (e) {}
+  try { if (statuslineReceiver) statuslineReceiver.stop(); } catch (e) {}
+  try { if (transcriptWatcher) transcriptWatcher.stop(); } catch (e) {}
+  cleanupDone = true;
+}
+
+app.on('before-quit', () => {
+  app.isQuitting = true;
+  if (!shutdownNotified) {
+    shutdownNotified = true;
+    try { relayClient.publishLeave(peerView(quotaEngine.getStateSummary())); } catch (e) {}
+  }
+  try { relayClient.stopListening(); } catch (e) {}
+  try { if (statuslineReceiver) statuslineReceiver.stop(); } catch (e) {}
+  try { if (transcriptWatcher) transcriptWatcher.stop(); } catch (e) {}
+});
 
 function settingsView() {
   const s = quotaEngine.getStateSummary();
   return {
+    needsSetup: cfg.needsSetup,
+    suggestedUserName: cfg.suggestedUserName || '',
     general: {
       closeToTray: cfg.app.close_to_tray,
       startHidden: cfg.app.start_hidden,
@@ -116,20 +145,23 @@ function settingsView() {
     },
     connection: {
       userName: cfg.userName,
-      peerName: cfg.peerName,
       topic: cfg.topic,
       server: cfg.server,
-      passphraseSet: !cfg.passphraseIsDefault // the passphrase itself never leaves the main process
+      passphraseSet: Boolean(cfg.passphrase) && !cfg.passphraseIsDefault
     },
     info: {
-      claudeAccount: Settings.claudeAccount(),
+      claudeAccount: accountInfo.email,
+      accountHashPreview: accountInfo.accountHash ? accountInfo.accountHash.slice(0, 8) : null,
       configPath: Settings.CONFIG_PATH,
       appVersion: app.getVersion(),
       relayStatus: relayClient.status,
       statusLineHookInstalled: hookInstalled,
       fiveHourHasReading: s.fiveHourHasReading,
       fiveHourSource: s.fiveHourSource,
-      fiveHourUpdatedAt: s.fiveHourUpdatedAt
+      fiveHourSourceName: s.fiveHourSourceName,
+      fiveHourUpdatedAt: s.fiveHourUpdatedAt,
+      totalPeers: s.totalPeers,
+      onlineCount: s.onlineCount
     }
   };
 }
@@ -137,36 +169,40 @@ function settingsView() {
 function applySettings(prev, next) {
   notifier.setPrefs(next.app);
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setAlwaysOnTop(next.app.always_on_top);
-  if (prev.userName !== next.userName || prev.peerName !== next.peerName) {
-    quotaEngine.setNames(next.userName, next.peerName);
+  if (prev.userName !== next.userName) {
+    quotaEngine.setUserName(next.userName || 'You');
   }
   const channelChanged = relayClient.reconfigure({
     userName: next.userName,
     passphrase: next.passphrase,
     topic: next.topic,
-    relayUrl: next.server
+    relayUrl: next.server,
+    accountHash: accountInfo.accountHash
   });
   if (channelChanged) {
-    quotaEngine.resetPeer();
-    lastUrgentKey = null; // announce ourselves on the new channel
+    quotaEngine.resetPeers();
+    lastUrgentKey = null;
   }
   buildTrayMenu();
   broadcastState();
   checkPublish();
 }
 
-// Publish only when something the peer cares about changed (see relay_client.js for the budget).
+// Publish only when something teammates care about changed.
 let lastUrgentKey = null;
 let lastNormalKey = null;
 
 function checkPublish() {
+  if (cfg.needsSetup || !relayClient.isConfigured()) return;
   const s = quotaEngine.getStateSummary();
   const urgentKey = JSON.stringify([
+    s.local.name,
     s.local.active,
     s.reservation.holder,
     s.reservation.until,
     lastSentPing ? lastSentPing.ts : 0,
-    s.fiveHourHasReading && s.fiveHourUsedPct >= cfg.app.quota_alert_pct
+    s.fiveHourHasReading && s.fiveHourUsedPct >= cfg.app.quota_alert_pct,
+    accountInfo.accountHash
   ]);
   const normalKey = JSON.stringify([
     s.fiveHourUsedPct,
@@ -175,7 +211,6 @@ function checkPublish() {
     s.local.rollingQ
   ]);
   if (lastUrgentKey === null) {
-    // First check after launch: announce ourselves.
     lastUrgentKey = urgentKey;
     lastNormalKey = normalKey;
     relayClient.requestPublish(true);
@@ -195,7 +230,6 @@ function handleOfficialChange(prev) {
   const cur = quotaEngine.officialFiveHour;
   if (!quotaEngine.getStateSummary().fiveHourHasReading) return;
   notifier.checkQuotaThreshold(cur.usedPercentage, cur.resetsAt);
-  // A new 5-hour window started: reset time moved forward and usage dropped.
   if (prev.resetsAt && cur.resetsAt && cur.resetsAt > prev.resetsAt + 60 && cur.usedPercentage < prev.usedPercentage) {
     notifier.notifyReset();
   }
@@ -203,25 +237,35 @@ function handleOfficialChange(prev) {
 
 function statusLineText() {
   const s = quotaEngine.getStateSummary();
-  let peer = `${s.peer.name} offline`;
-  if (s.peer.online) peer = `${s.peer.name} ${s.peer.active ? 'active' : 'idle'}`;
+  let team = '0 teammates';
+  if (s.totalPeers > 0) {
+    if (s.activeCount > 0) {
+      team = s.activePeerNames.length <= 2
+        ? `${s.activePeerNames.join(', ')} active`
+        : `${s.activeCount} active · ${s.onlineCount} online`;
+    } else if (s.onlineCount > 0) {
+      team = `${s.onlineCount} online`;
+    } else {
+      team = `${s.totalPeers} offline`;
+    }
+  }
   const tok = s.local.tokens5h >= 1000 ? `${Math.round(s.local.tokens5h / 1000)}k` : String(s.local.tokens5h || 0);
   const shareText = s.local.quotaPct != null ? `you ${s.local.quotaPct}% · ${tok} tok` : `you ${tok} tok`;
-  const parts = [s.fiveHourHasReading ? `Duo 5h ${s.fiveHourUsedPct}%` : 'Duo 5h --', shareText, peer];
+  const parts = [s.fiveHourHasReading ? `Duo 5h ${s.fiveHourUsedPct}%` : 'Duo 5h --', shareText, team];
   const r = s.reservation;
   if (r.holder && r.until > Date.now()) {
     parts.push(`focus: ${r.holder} ${Math.max(1, Math.round((r.until - Date.now()) / 60000))}m`);
   }
-  if (s.isCollision) parts.push('both prompting');
+  if (s.isCollision) parts.push('concurrent');
   return parts.join(' | ');
 }
 
 function createMainWindow() {
   mainWindow = new BrowserWindow({
-    width: 780,
-    height: 560,
-    minWidth: 640,
-    minHeight: 480,
+    width: 960,
+    height: 640,
+    minWidth: 680,
+    minHeight: 500,
     center: true,
     show: false,
     icon: fs.existsSync(iconPath) ? iconPath : iconPng,
@@ -234,12 +278,11 @@ function createMainWindow() {
     }
   });
 
-  // No File / Edit / View / Window bar: everything lives in the app's own settings and the tray.
   mainWindow.removeMenu();
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   const maybeShow = () => {
-    if (!launchedHidden && !cfg.app.start_hidden && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    if ((!launchedHidden && !cfg.app.start_hidden || cfg.needsSetup) && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       mainWindow.show();
       mainWindow.focus();
     }
@@ -250,17 +293,19 @@ function createMainWindow() {
   mainWindow.on('focus', refreshNow);
 
   mainWindow.on('close', (event) => {
-    if (!cfg.app.close_to_tray) {
-      app.isQuitting = true; // "Close quits the app"
+    if (!cfg.app.close_to_tray || app.isQuitting) {
+      app.isQuitting = true;
+      if (!cleanupDone) {
+        event.preventDefault();
+        gracefulCleanup().finally(() => app.quit());
+      }
       return;
     }
-    if (!app.isQuitting) {
-      event.preventDefault();
-      mainWindow.hide();
-      if (!shownTrayHint) {
-        shownTrayHint = true;
-        notifier.showToast('Claude-Duo is still running', 'It keeps syncing from the system tray. Right-click the tray icon to quit.', false);
-      }
+    event.preventDefault();
+    mainWindow.hide();
+    if (!shownTrayHint) {
+      shownTrayHint = true;
+      notifier.showToast('Claude-Duo is still running', 'It keeps syncing from the system tray. Right-click the tray icon to quit.', false);
     }
   });
 }
@@ -276,12 +321,11 @@ function buildTrayMenu() {
       label: 'Settings...',
       click: () => {
         showMainWindow();
-        if (mainWindow) mainWindow.webContents.send('open_settings');
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('open_settings');
       }
     },
     { type: 'separator' },
     {
-      // Off by default. Only the packaged exe can register itself; `npm start` runs electron.exe.
       label: 'Start with Windows',
       type: 'checkbox',
       checked: app.isPackaged && isAutoStartEnabled(),
@@ -294,8 +338,8 @@ function buildTrayMenu() {
     { type: 'separator' },
     {
       label: 'Quit',
-      click: () => {
-        app.isQuitting = true;
+      click: async () => {
+        await gracefulCleanup();
         app.quit();
       }
     }
@@ -309,19 +353,11 @@ function createTray() {
     tray = new Tray(chosenIcon);
     tray.setToolTip('Claude-Duo');
     buildTrayMenu();
-    tray.on('double-click', () => {
-      if (mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    });
+    tray.on('double-click', () => showMainWindow());
     tray.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isVisible()) {
-          mainWindow.focus();
-        } else {
-          mainWindow.show();
-        }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isVisible()) mainWindow.focus();
+        else mainWindow.show();
       }
     });
   } catch (err) {}
@@ -333,13 +369,31 @@ function broadcastState() {
     mainWindow.webContents.send('state_updated', state);
   }
   if (tray) {
-    const peerStatus = `${state.peer.name} ${state.peer.online ? (state.peer.active ? 'active' : 'idle') : 'offline'}`;
     const pct = state.fiveHourHasReading ? `${state.fiveHourUsedPct}%` : 'no reading yet';
-    tray.setToolTip(`Claude-Duo Â· 5h ${pct} Â· ${peerStatus}`);
+    const team = state.onlineCount > 0
+      ? `${state.onlineCount} online${state.activeCount > 0 ? ` (${state.activeCount} active)` : ''}`
+      : 'no teammates online';
+    tray.setToolTip(`Claude-Duo · 5h ${pct} · ${team}`);
+  }
+}
+
+function syncAccountIdentity() {
+  const nextInfo = Settings.claudeAccountInfo();
+  if (nextInfo.accountHash !== accountInfo.accountHash || nextInfo.email !== accountInfo.email) {
+    accountInfo = nextInfo;
+    relayClient.setAccountHash(accountInfo.accountHash);
+    const dropped = quotaEngine.setAccountHash(accountInfo.accountHash);
+    lastUrgentKey = null;
+    if (dropped) broadcastState();
+    checkPublish();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('settings_updated', settingsView());
+    }
   }
 }
 
 function checkClaudeJsonLimits() {
+  syncAccountIdentity();
   try {
     const claudeJsonPath = path.join(os.homedir(), '.claude.json');
     if (!fs.existsSync(claudeJsonPath)) return false;
@@ -385,7 +439,6 @@ function checkClaudeJsonLimits() {
   }
 }
 
-// Watch the directory: a file watch dies when Claude Code replaces the file.
 let claudeJsonTimer = null;
 function watchClaudeJson() {
   try {
@@ -453,7 +506,14 @@ function usageApiView() {
 }
 
 function appState() {
-  return { ...quotaEngine.getStateSummary(), relayStatus: relayClient.status, usageApi: usageApiView() };
+  return {
+    ...quotaEngine.getStateSummary(),
+    needsSetup: cfg.needsSetup,
+    suggestedUserName: cfg.suggestedUserName || '',
+    relayStatus: relayClient.status,
+    relayConfigured: relayClient.isConfigured(),
+    usageApi: usageApiView()
+  };
 }
 
 function watchCredentials() {
@@ -466,6 +526,7 @@ function watchCredentials() {
         t = null;
         usageApi.blockedUntil = 0;
         usageApi.lastAttemptAt = 0;
+        syncAccountIdentity();
         pollUsageApi(true);
       }, 1000);
     });
@@ -498,9 +559,9 @@ app.whenReady().then(() => {
   // 1. Auto-install Claude Code statusline hook
   hookInstalled = StatuslineReceiver.installHook();
 
-  // 2. Create standard Desktop Window
+  // 2. Create Desktop Window
   createMainWindow();
-  initUpdater(() => mainWindow);
+  updaterControl = initUpdater(() => mainWindow, gracefulCleanup);
 
   // 3. Create Tray Icon
   createTray();
@@ -508,12 +569,10 @@ app.whenReady().then(() => {
   // 4. Start Statusline Receiver
   statuslineReceiver = new StatuslineReceiver(4821, (data) => {
     const prev = { ...quotaEngine.officialFiveHour };
-    // Idle sessions' status lines repeat stale numbers, so defer to live usage.
     const apiLive = usageApi.status === 'live' && Date.now() - usageApi.lastOkAt < 2 * USAGE_POLL_HIDDEN_MS;
     const changed = apiLive ? false : quotaEngine.updateOfficialLimits(data);
     if (apiLive) pollUsageApi(true);
     quotaEngine.recordStatuslineTelemetry(data);
-    // The status line refreshes while Claude Code is working: pick up new transcript usage soon.
     if (transcriptWatcher) transcriptWatcher.scanSoon();
     if (changed) {
       handleOfficialChange(prev);
@@ -529,7 +588,6 @@ app.whenReady().then(() => {
   try {
     usageDb = new UsageDb(path.join(os.homedir(), '.claude-duo', 'usage.db'));
     quotaEngine.attachDb(usageDb);
-    // Restarts resume transcripts where they stopped, so the live window comes from the database.
     for (const turn of usageDb.turnsSince(Date.now() - 5 * 3600 * 1000)) quotaEngine.recordLocalTurn(turn);
   } catch (e) {
     usageDb = null;
@@ -554,44 +612,79 @@ app.whenReady().then(() => {
   pollUsageApi();
   watchCredentials();
 
-  // 6. Start Relay Client
-  let lastHandledPingTs = Date.now();
-  const FRESH_MS = 2 * 60 * 1000; // don't toast about reservations replayed from history
+  // 6. Start Relay Client (only after initial setup is done)
+  const appStartTs = Date.now();
+  const lastHandledPingByDevice = new Map();
+  const FRESH_MS = 2 * 60 * 1000;
 
-  relayClient.on('peer_update', (envelope) => {
-    if (envelope.state) {
-      const prev = { ...quotaEngine.officialFiveHour };
-      const result = quotaEngine.updatePeerState(envelope.state, envelope.ts);
-      const fresh = envelope.ts && (Date.now() - envelope.ts) < FRESH_MS;
+  relayClient.on('peer_update', (envelope, meta = {}) => {
+    if (!envelope || !envelope.state) return;
+    const prev = { ...quotaEngine.officialFiveHour };
+    const result = quotaEngine.updatePeerState(envelope, meta);
+    if (result.ignoredAccountMismatch) return;
 
-      // Handle peer ping toast
-      if (envelope.state.lastPing && envelope.state.lastPing.sender !== cfg.userName) {
-        if (envelope.state.lastPing.ts > lastHandledPingTs) {
-          lastHandledPingTs = envelope.state.lastPing.ts;
-          notifier.showToast(`Ping from ${envelope.state.lastPing.sender}`, envelope.state.lastPing.message || 'Hey! Are you using Claude right now?', false, 'ping');
-        }
+    const fresh = !meta.fromSnapshot && envelope.ts && (Date.now() - envelope.ts) < FRESH_MS;
+
+    // Handle peer ping toast (skip replay snapshots, allow minor clock skew)
+    const lp = envelope.state.lastPing;
+    if (lp && !meta.fromSnapshot && envelope.deviceId !== cfg.deviceId) {
+      const prevPingTs = lastHandledPingByDevice.get(envelope.deviceId) || (appStartTs - 30000);
+      if (lp.ts > prevPingTs) {
+        lastHandledPingByDevice.set(envelope.deviceId, lp.ts);
+        notifier.showToast(`Ping from ${lp.sender || envelope.sender || 'Teammate'}`, lp.message || 'Hey! Are you using Claude right now?', false, 'ping');
       }
+    }
 
-      // Handle peer focus reservation
-      if (result.reservationChanged && fresh) {
-        const now = quotaEngine.reservation;
-        const before = result.prevReservation;
-        if (now.holder && now.holder !== cfg.userName && now.until > Date.now()) {
-          const mins = Math.max(1, Math.round((now.until - Date.now()) / 60000));
-          notifier.showToast('Focus requested', `${now.holder} requested ${mins} minutes of focus time.`, false, 'focus');
-        } else if (!now.holder && before.holder && before.holder !== cfg.userName) {
-          notifier.showToast('Focus finished', `${before.holder} finished focus time. Capacity is open.`, false, 'focus');
-        }
+    // Handle peer focus reservation
+    if (result.reservationChanged && fresh) {
+      const now = quotaEngine.reservation;
+      const before = result.prevReservation;
+      if (now.holder && now.holder !== cfg.userName && now.until > Date.now()) {
+        const mins = Math.max(1, Math.round((now.until - Date.now()) / 60000));
+        notifier.showToast('Focus requested', `${now.holder} requested ${mins} minutes of focus time.`, false, 'focus');
+      } else if (!now.holder && before.holder && before.holder !== cfg.userName) {
+        notifier.showToast('Focus finished', `${before.holder} finished focus time. Capacity is open.`, false, 'focus');
       }
+    }
 
-      if (result.officialChanged) handleOfficialChange(prev);
+    if (result.officialChanged) handleOfficialChange(prev);
 
+    broadcastState();
+    checkPublish();
+  });
+
+  relayClient.on('peer_leave', ({ deviceId, ts }) => {
+    if (quotaEngine.markPeerOffline(deviceId, ts)) {
       broadcastState();
-      checkPublish();
     }
   });
-  relayClient.on('status', () => broadcastState());
-  relayClient.startListening();
+
+  relayClient.on('status', (status) => {
+    broadcastState();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('settings_updated', settingsView());
+    }
+    if (status === 'connected' && relayClient.pendingPublish) {
+      relayClient.requestPublish(true);
+    }
+  });
+
+  if (!cfg.needsSetup && relayClient.isConfigured()) {
+    relayClient.startListening();
+  }
+
+  // Wake / screen unlock recovery so zombie sockets reconnect immediately after sleep.
+  try {
+    const onWake = () => {
+      if (!cfg.needsSetup && relayClient.isConfigured()) {
+        relayClient.forceReconnect();
+      }
+      refreshNow();
+      if (updaterControl && updaterControl.checkIfStale) updaterControl.checkIfStale();
+    };
+    powerMonitor.on('resume', onWake);
+    powerMonitor.on('unlock-screen', onWake);
+  } catch (e) {}
 
   // 7. Ticker (every 3 seconds): refresh UI and publish only if something changed
   setInterval(() => {
@@ -603,9 +696,7 @@ app.whenReady().then(() => {
 });
 
 // IPC handlers
-ipcMain.handle('get_state', () => {
-  return appState();
-});
+ipcMain.handle('get_state', () => appState());
 
 ipcMain.handle('open_claude_signin', () => {
   const cli = findClaudeCli();
@@ -623,7 +714,6 @@ ipcMain.handle('send_ping', (e, msg) => {
   return true;
 });
 
-// Duration comes from Settings > Focus; the renderer's argument is ignored so both stay in sync.
 ipcMain.handle('take_priority', () => {
   quotaEngine.takeTheWheel(cfg.userName, cfg.app.focus_minutes);
   checkPublish();
@@ -638,8 +728,16 @@ ipcMain.handle('release_priority', () => {
   return appState();
 });
 
-ipcMain.handle('quit_app', () => {
-  app.isQuitting = true;
+ipcMain.handle('reconnect_relay', () => {
+  if (!cfg.needsSetup && relayClient.isConfigured()) {
+    relayClient.forceReconnect();
+  }
+  refreshNow();
+  return appState();
+});
+
+ipcMain.handle('quit_app', async () => {
+  await gracefulCleanup();
   app.quit();
 });
 
@@ -647,9 +745,6 @@ ipcMain.handle('quit_app', () => {
 
 ipcMain.handle('get_settings', () => settingsView());
 
-// patch: any subset of { general, notifications, focus, connection } using the same keys as get_settings.
-// connection.passphrase: a new passphrase, or empty/missing to keep the current one.
-// Returns { ok: true, settings } or { ok: false, errors: { field: message } }.
 ipcMain.handle('save_settings', (e, patch = {}) => {
   const { errors, next } = Settings.validate(cfg, patch);
   if (Object.keys(errors).length) return { ok: false, errors };
@@ -666,10 +761,9 @@ ipcMain.handle('save_settings', (e, patch = {}) => {
   applySettings(prev, next);
   const view = settingsView();
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings_updated', view);
-  return { ok: true, settings: view };
+  return { ok: true, settings: view, state: appState() };
 });
 
-// Checks the relay server is reachable without spending any of the daily message budget.
 ipcMain.handle('test_connection', (e, server) => relayClient.testConnection(server || cfg.server));
 
 ipcMain.handle('reveal_config', () => {

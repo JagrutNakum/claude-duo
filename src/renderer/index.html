@@ -10,9 +10,80 @@
 <body>
   <div class="app-shell">
 
+    <!-- First-Run Setup View -->
+    <div id="setup-view" class="view-panel" style="display: none;">
+      <div class="setup-card">
+        <div class="setup-brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+              <rect x="2" y="2" width="60" height="60" rx="14" fill="#d97736"/>
+              <g transform="translate(8 8) scale(2)">
+                <path fill="#ffffff" stroke="#ffffff" stroke-width="0.6" stroke-linejoin="round"
+                  d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>
+              </g>
+            </svg>
+          </div>
+          <div>
+            <div class="setup-title">Set up Claude-Duo</div>
+            <div class="setup-subtitle">Connect with teammates sharing the same Claude account</div>
+          </div>
+        </div>
+
+        <form id="setup-form" onsubmit="event.preventDefault(); saveSetup();">
+          <div class="form-group">
+            <label class="form-label" for="setup-userName">Your name</label>
+            <input type="text" id="setup-userName" class="input-box" placeholder="e.g. Alice" autocomplete="off">
+            <div class="field-hint">Broadcast to teammates on your account so everyone knows who is active.</div>
+            <div class="field-error" id="err-setup-userName"></div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="setup-topic">Channel / Topic</label>
+              <input type="text" id="setup-topic" class="input-box" placeholder="e.g. team-claude-alpha" autocomplete="off">
+              <div class="field-error" id="err-setup-topic"></div>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="setup-passphrase">Shared passphrase</label>
+              <div class="input-with-action">
+                <input type="password" id="setup-passphrase" class="input-box" placeholder="At least 8 characters" autocomplete="off">
+                <button type="button" class="pass-toggle-btn" onclick="toggleInputVisibility('setup-passphrase', 'setup-eye-icon')" aria-label="Toggle passphrase visibility">
+                  <span id="setup-eye-icon">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
+                      <circle cx="12" cy="12" r="3"/>
+                    </svg>
+                  </span>
+                </button>
+              </div>
+              <div class="field-error" id="err-setup-passphrase"></div>
+            </div>
+          </div>
+
+          <details class="setup-advanced">
+            <summary>Relay server (optional)</summary>
+            <div class="form-group" style="margin-top: 8px;">
+              <label class="form-label" for="setup-server">Relay server URL</label>
+              <input type="text" id="setup-server" class="input-box" value="https://ntfy.sh" placeholder="https://ntfy.sh" autocomplete="off">
+              <div class="field-hint">Use a wss:// Cloudflare relay URL for 10+ concurrent teammates.</div>
+              <div class="field-error" id="err-setup-server"></div>
+            </div>
+          </details>
+
+          <div class="field-error" id="err-setup-_form"></div>
+
+          <div class="setup-actions">
+            <button type="submit" class="btn btn-primary" id="setup-submit-btn">
+              <span>Start syncing</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- Dashboard View -->
     <div id="dashboard-view" class="view-panel">
-      <!-- Top bar -->
       <header class="app-header">
         <div class="brand">
           <div class="brand-icon" aria-hidden="true">
@@ -26,16 +97,16 @@
           </div>
           <div>
             <div class="brand-title">Claude-Duo</div>
-            <div class="brand-subtitle">Shared Claude Pro companion</div>
+            <div class="brand-subtitle">Shared Claude account companion</div>
           </div>
         </div>
         <div class="header-status">
           <button class="btn btn-primary btn-sm update-ready-btn" id="update-btn" onclick="installUpdate()" style="display: none;" title="Restart to apply update">Restart to update</button>
           <button class="btn btn-secondary btn-sm" id="nav-usage-btn" onclick="openUsage()" title="View token usage and activity heatmap">Usage &amp; Heatmap</button>
-          <div class="status-badge" id="relay-badge">
+          <button type="button" class="status-badge status-badge-btn" id="relay-badge" onclick="reconnectRelay()" title="Click to sync and reconnect">
             <span class="dot" id="relay-dot" role="status"></span>
             <span id="relay-topic">Connecting…</span>
-          </div>
+          </button>
           <button class="icon-btn" id="open-settings-btn" title="Settings" aria-label="Settings" onclick="openSettings()">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
@@ -45,159 +116,145 @@
         </div>
       </header>
 
-  <!-- 5-hour capacity meter -->
-  <section class="hero-box">
-    <div class="hero-top">
-      <div>
-        <div class="hero-label">5-hour rolling allowance</div>
+      <!-- Account Match Notice (when Claude Code isn't signed in locally) -->
+      <div class="account-banner" id="account-banner" style="display: none;">
+        <span>Sign in to Claude Code on this PC so Claude-Duo can match teammates using the same Claude account.</span>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="openClaudeSignin()">Sign in to Claude Code</button>
+      </div>
+
+      <!-- 5-hour capacity meter -->
+      <section class="hero-box">
+        <div class="hero-top">
+          <div>
+            <div class="hero-label">5-hour rolling allowance</div>
+            <div class="hero-meta">
+              <span id="reset-countdown">Resets in --</span>
+              <span class="meta-separator">·</span>
+              <span id="reset-clock">--:--</span>
+            </div>
+          </div>
+          <div class="hero-number" id="quota-number">0%</div>
+        </div>
+
+        <div class="progress-track" id="progress-track">
+          <div class="progress-fill neutral" id="quota-fill-neutral"></div>
+          <div class="progress-segments" id="quota-segments"></div>
+          <div class="progress-tick tick-75" aria-hidden="true"></div>
+          <div class="progress-tick tick-85" aria-hidden="true"></div>
+        </div>
+
+        <div class="progress-breakdown" id="progress-breakdown" aria-label="5-hour usage breakdown">
+          <div class="breakdown-split" id="breakdown-split" style="display: none;"></div>
+          <div class="breakdown-unsplit" id="breakdown-unsplit">
+            <span class="swatch neutral" aria-hidden="true"></span>
+            <span id="breakdown-unsplit-label">Account total · split starts when teammates connect</span>
+          </div>
+          <div class="pace-badge" id="pace-badge" style="display: none; margin-left: auto;">
+            <span id="pace-label"></span>
+          </div>
+        </div>
+
         <div class="hero-meta">
-          <span id="reset-countdown">Resets in --</span>
-          <span class="meta-separator">·</span>
-          <span id="reset-clock">--:--</span>
+          <div class="hero-meta-left" id="hero-meta-status">
+            <span id="relay-status">Updated just now</span>
+            <button id="usage-signin" class="btn btn-secondary btn-sm usage-signin" type="button" style="display: none;">Sign in to Claude Code</button>
+            <span id="collision-alert" class="collision-alert" aria-live="polite">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="alert-icon" aria-hidden="true">
+                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
+                <line x1="12" x2="12" y1="9" y2="13"/>
+                <line x1="12" x2="12.01" y1="17" y2="17"/>
+              </svg>
+              <span id="collision-text">Concurrency: multiple users prompting</span>
+            </span>
+          </div>
+          <span id="weekly-ceiling">Weekly allowance: 0%</span>
         </div>
-      </div>
-      <div class="hero-number" id="quota-number">0%</div>
-    </div>
+      </section>
 
-    <div class="progress-track">
-      <div class="progress-fill neutral" id="quota-fill-neutral"></div>
-      <div class="progress-fill you" id="quota-fill-you"></div>
-      <div class="progress-fill peer" id="quota-fill-peer"></div>
-      <div class="progress-tick tick-75" aria-hidden="true"></div>
-      <div class="progress-tick tick-85" aria-hidden="true"></div>
-    </div>
+      <!-- Responsive Dashboard Body: Local (left) + Teammates (right) -->
+      <main class="dashboard-main">
+        <div class="dash-local-col">
+          <!-- Local user card -->
+          <div class="user-card you">
+            <div class="card-header">
+              <div class="user-title">
+                <span id="local-name">You</span>
+                <span class="user-role">This PC</span>
+              </div>
+              <div class="presence-status" id="local-badge">
+                <span class="dot" id="local-dot" role="status"></span>
+                <span id="local-status">Idle</span>
+              </div>
+            </div>
+            <div class="stat-item">
+              <span class="stat-key"><span class="swatch you" aria-hidden="true"></span>5-hour share</span>
+              <span class="stat-val" id="local-share">Not split</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-key">Token load</span>
+              <span class="stat-val stat-val-text" id="local-tokens">-</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-key">Activity</span>
+              <span class="stat-val stat-val-text" id="local-activity">-</span>
+            </div>
+          </div>
 
-    <div class="progress-breakdown" id="progress-breakdown" aria-label="5-hour usage breakdown">
-      <div class="breakdown-split" id="breakdown-split" style="display: flex; gap: 16px;">
-        <div class="breakdown-item you">
-          <span class="swatch you" aria-hidden="true"></span>
-          <span id="breakdown-you-label">You: 0%</span>
+          <!-- Local sessions breakdown list -->
+          <div class="sessions-panel" id="sessions-panel" style="display: none;">
+            <div class="sessions-panel-title">Recent local sessions</div>
+            <div class="sessions-list" id="sessions-list"></div>
+          </div>
         </div>
-        <div class="breakdown-item peer">
-          <span class="swatch peer" aria-hidden="true"></span>
-          <span id="breakdown-peer-label">Teammate: 0%</span>
-        </div>
-      </div>
-      <div class="breakdown-unsplit" id="breakdown-unsplit" style="display: none;">
-        <span class="swatch neutral" aria-hidden="true"></span>
-        <span id="breakdown-unsplit-label">Account total · split starts when teammate connects</span>
-      </div>
-      <div class="pace-badge" id="pace-badge" style="display: none; margin-left: auto;">
-        <span id="pace-label"></span>
-      </div>
-    </div>
 
-    <div class="hero-meta">
-      <div class="hero-meta-left" id="hero-meta-status">
-        <span id="relay-status">Updated just now</span>
-        <button id="usage-signin" class="btn btn-secondary btn-sm usage-signin" type="button" style="display: none;">Sign in to Claude Code</button>
-        <span id="collision-alert" class="collision-alert" aria-live="polite">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="alert-icon" aria-hidden="true">
-            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
-            <line x1="12" x2="12" y1="9" y2="13"/>
-            <line x1="12" x2="12.01" y1="17" y2="17"/>
-          </svg>
-          <span>Concurrency: both prompting</span>
-        </span>
-      </div>
-      <span id="weekly-ceiling">Weekly allowance: 0%</span>
-    </div>
-  </section>
+        <!-- Teammates roster -->
+        <section class="team-panel" aria-label="Connected teammates">
+          <div class="team-panel-header">
+            <div class="team-panel-title">Teammates</div>
+            <div class="team-summary" id="team-summary">Waiting for teammates</div>
+          </div>
+          <div class="team-list" id="team-list">
+            <div class="team-empty" id="team-empty">
+              No teammates on this Claude account yet. Anyone using the same channel, passphrase, and Claude account appears here automatically.
+            </div>
+          </div>
+        </section>
+      </main>
 
-  <!-- Side-by-side user cards -->
-  <main class="cards-grid">
-    <!-- Local user -->
-    <div class="user-card you">
-      <div class="card-header">
-        <div class="user-title">
-          <span id="local-name">You</span>
-          <span class="user-role">This PC</span>
+      <!-- Bottom actions -->
+      <footer class="bottom-panel">
+        <div class="ping-form">
+          <input type="text" id="ping-input" class="input-box" placeholder="Send quick ping to teammates…" onkeydown="if(event.key==='Enter') sendPing();">
+          <button class="btn btn-primary" onclick="sendPing()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m22 2-7 20-4-9-9-4Z"/>
+              <path d="M22 2 11 13"/>
+            </svg>
+            <span>Send ping</span>
+          </button>
         </div>
-        <div class="presence-status" id="local-badge">
-          <span class="dot" id="local-dot" role="status"></span>
-          <span id="local-status">Idle</span>
+        <div class="focus-group">
+          <button class="btn btn-priority" id="priority-btn" onclick="togglePriority()">
+            <span id="priority-icon" class="btn-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/>
+                <polyline points="12 6 12 12 16 14"/>
+              </svg>
+            </span>
+            <span id="priority-text">Request 20m focus</span>
+          </button>
+          <div class="info-tooltip-wrapper">
+            <button type="button" class="icon-btn info-btn" aria-label="About focus request" tabindex="0">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M12 16v-4"/>
+                <path d="M12 8h.01"/>
+              </svg>
+            </button>
+            <div class="info-tooltip" role="tooltip">Advisory courtesy notice. Requests uninterrupted focus time from your teammates. Terminal access is never blocked or restricted.</div>
+          </div>
         </div>
-      </div>
-      <div class="stat-item">
-        <span class="stat-key"><span class="swatch you" aria-hidden="true"></span>5-hour share</span>
-        <span class="stat-val" id="local-share">Untracked</span>
-      </div>
-      <div class="stat-item">
-        <span class="stat-key">Token load</span>
-        <span class="stat-val stat-val-text" id="local-tokens">-</span>
-      </div>
-      <div class="stat-item">
-        <span class="stat-key">Activity</span>
-        <span class="stat-val stat-val-text" id="local-activity">-</span>
-      </div>
-    </div>
-
-    <!-- Peer user -->
-    <div class="user-card">
-      <div class="card-header">
-        <div class="user-title">
-          <span id="peer-name">Teammate</span>
-          <span class="user-role">Remote PC</span>
-        </div>
-        <div class="presence-status" id="peer-badge">
-          <span class="dot" id="peer-dot" role="status"></span>
-          <span id="peer-status">Offline</span>
-        </div>
-      </div>
-      <div class="stat-item">
-        <span class="stat-key"><span class="swatch peer" aria-hidden="true"></span>5-hour share</span>
-        <span class="stat-val" id="peer-share">Untracked</span>
-      </div>
-      <div class="stat-item">
-        <span class="stat-key">Token load</span>
-        <span class="stat-val stat-val-text" id="peer-tokens">Waiting for connection</span>
-      </div>
-      <div class="stat-item">
-        <span class="stat-key">Activity</span>
-        <span class="stat-val stat-val-text" id="peer-activity">Waiting for connection</span>
-      </div>
-    </div>
-  </main>
-
-  <!-- Sessions breakdown list -->
-  <div class="sessions-panel" id="sessions-panel" style="display: none;">
-    <div class="sessions-list" id="sessions-list"></div>
-  </div>
-
-  <!-- Bottom actions -->
-  <footer class="bottom-panel">
-    <div class="ping-form">
-      <input type="text" id="ping-input" class="input-box" placeholder="Send quick ping to teammate…" onkeydown="if(event.key==='Enter') sendPing();">
-      <button class="btn btn-primary" onclick="sendPing()">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="m22 2-7 20-4-9-9-4Z"/>
-          <path d="M22 2 11 13"/>
-        </svg>
-        <span>Send ping</span>
-      </button>
-    </div>
-    <div class="focus-group">
-      <button class="btn btn-priority" id="priority-btn" onclick="togglePriority()">
-        <span id="priority-icon" class="btn-icon" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="10"/>
-            <polyline points="12 6 12 12 16 14"/>
-          </svg>
-        </span>
-        <span id="priority-text">Request 20m focus</span>
-      </button>
-      <div class="info-tooltip-wrapper">
-        <button type="button" class="icon-btn info-btn" aria-label="About focus request" tabindex="0">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="10"/>
-            <path d="M12 16v-4"/>
-            <path d="M12 8h.01"/>
-          </svg>
-        </button>
-        <div class="info-tooltip" role="tooltip">Advisory courtesy notice. Requests uninterrupted focus time from your teammate. Terminal access is never blocked or restricted.</div>
-      </div>
-    </div>
-  </footer>
+      </footer>
     </div>
 
     <!-- Usage Facts View -->
@@ -210,7 +267,7 @@
           </svg>
           <span>Dashboard</span>
         </button>
-        <div class="settings-title">Token Usage Facts</div>
+        <div class="settings-title">Usage &amp; Activity</div>
       </div>
 
       <div class="usage-body" id="usage-body">
@@ -220,64 +277,70 @@
           <div class="usage-metrics-grid" id="usage-window-grid"></div>
         </section>
 
-        <!-- Activity Heatmap Section -->
+        <!-- 2. Activity Heatmap / Chart Section -->
         <section class="usage-section" id="heatmap-section">
           <div class="usage-section-header">
-            <div class="usage-section-title">Activity Heatmap</div>
+            <div class="usage-section-title">Activity heatmap</div>
             <div class="heatmap-header-controls">
+              <select id="heatmap-filter" class="heatmap-filter" onchange="onHeatmapFilterChange(this.value)" aria-label="Filter activity by user">
+                <option value="all">You + Team</option>
+                <option value="local">Only you</option>
+              </select>
               <div class="heatmap-tabs" role="tablist">
-                <button type="button" class="heatmap-tab active" data-view="month" onclick="switchHeatmapTab('month')">30 Days</button>
-                <button type="button" class="heatmap-tab" data-view="week" onclick="switchHeatmapTab('week')">7 Days</button>
+                <button type="button" class="heatmap-tab active" data-view="month" onclick="switchHeatmapTab('month')">30 days</button>
+                <button type="button" class="heatmap-tab" data-view="week" onclick="switchHeatmapTab('week')">7 days</button>
                 <button type="button" class="heatmap-tab" data-view="day" onclick="switchHeatmapTab('day')">Today (24h)</button>
               </div>
               <div class="heatmap-legend">
-                <span class="heatmap-legend-item"><span class="swatch you"></span><span id="heatmap-legend-you">You</span></span>
-                <span class="heatmap-legend-item"><span class="swatch peer"></span><span id="heatmap-legend-peer">Teammate</span></span>
+                <span class="heatmap-legend-item" id="heatmap-legend-you-wrap"><span class="swatch you"></span><span id="heatmap-legend-you">You</span></span>
+                <span class="heatmap-legend-item" id="heatmap-legend-peer-wrap"><span class="swatch team"></span><span id="heatmap-legend-peer">Team</span></span>
               </div>
             </div>
           </div>
           <div class="heatmap-card">
             <div id="heatmap-content" class="heatmap-content"></div>
             <div id="heatmap-hover-info" class="heatmap-hover-info">
-              <span id="heatmap-info-text">Hover over any day or hour to view usage details</span>
+              <div id="heatmap-info-text" class="heatmap-info-primary"></div>
+              <div id="heatmap-info-contributors" class="heatmap-info-contributors"></div>
             </div>
           </div>
         </section>
 
-        <!-- 2. Sessions in window -->
-        <section class="usage-section">
-          <div class="usage-section-title">Active sessions in window</div>
-          <div class="usage-table-card">
-            <div class="usage-table-header sessions-header">
-              <span class="col-title">Session / Project</span>
-              <span class="col-model">Model &amp; Effort</span>
-              <span class="col-output">Output</span>
-              <span class="col-cache">Cache Reads</span>
-              <span class="col-cost">Share of PC</span>
+        <!-- 3. Sessions & By Model (side-by-side on wide screens) -->
+        <div class="usage-tables-grid">
+          <section class="usage-section">
+            <div class="usage-section-title">Active sessions in window</div>
+            <div class="usage-table-card">
+              <div class="usage-table-header sessions-header">
+                <span class="col-title">Session / Project</span>
+                <span class="col-model">Model</span>
+                <span class="col-output">Output</span>
+                <span class="col-cache">Cache reads</span>
+                <span class="col-cost">Share of PC</span>
+              </div>
+              <div id="usage-sessions-list" class="usage-table-body"></div>
             </div>
-            <div id="usage-sessions-list" class="usage-table-body"></div>
-          </div>
-        </section>
+          </section>
 
-        <!-- 3. By Model -->
-        <section class="usage-section">
-          <div class="usage-section-title">By Model (Window)</div>
-          <div class="usage-table-card">
-            <div class="usage-table-header models-header">
-              <span class="col-model-name">Model</span>
-              <span class="col-model-turns">Turns</span>
-              <span class="col-model-in">Input</span>
-              <span class="col-model-out">Output (Thinking)</span>
-              <span class="col-model-cw">Cache Write</span>
-              <span class="col-model-cr">Cache Read</span>
+          <section class="usage-section">
+            <div class="usage-section-title">By model (window)</div>
+            <div class="usage-table-card">
+              <div class="usage-table-header models-header">
+                <span class="col-model-name">Model</span>
+                <span class="col-model-turns">Turns</span>
+                <span class="col-model-in">Input</span>
+                <span class="col-model-out">Output</span>
+                <span class="col-model-cw">Cache write</span>
+                <span class="col-model-cr">Cache read</span>
+              </div>
+              <div id="usage-models-list" class="usage-table-body"></div>
             </div>
-            <div id="usage-models-list" class="usage-table-body"></div>
-          </div>
-        </section>
+          </section>
+        </div>
 
         <!-- 4. Historical Totals -->
         <section class="usage-section">
-          <div class="usage-section-title">Totals by Period</div>
+          <div class="usage-section-title">Totals by period</div>
           <div class="usage-periods-grid" id="usage-periods-grid"></div>
         </section>
       </div>
@@ -431,7 +494,7 @@
               <div class="toggle-row">
                 <div class="toggle-label">
                   <div class="toggle-title">Teammate pings</div>
-                  <div class="toggle-desc">Notify when your teammate sends a ping.</div>
+                  <div class="toggle-desc">Notify when any teammate sends a ping.</div>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="set-notif-ping" onchange="saveNotifField('ping', this.checked)">
@@ -475,32 +538,24 @@
                 <button type="button" class="segment-btn" data-minutes="30" onclick="saveFocusMinutes(30)">30m</button>
                 <button type="button" class="segment-btn" data-minutes="60" onclick="saveFocusMinutes(60)">60m</button>
               </div>
-              <div class="field-hint" style="margin-top: 8px;">The dashboard button will request this duration. Advisory only, terminal access is never blocked.</div>
+              <div class="field-hint" style="margin-top: 8px;">The dashboard button requests this duration. Advisory only, terminal access is never blocked.</div>
               <div class="field-error" id="err-minutes"></div>
             </div>
           </div>
 
           <!-- Connection Pane -->
           <div class="settings-pane" id="pane-connection" style="display: none;">
-            <div class="pane-title">Connection & sync</div>
+            <div class="pane-title">Connection &amp; sync</div>
             <form onsubmit="event.preventDefault(); saveConnection();">
-              <div class="form-row">
-                <div class="form-group">
-                  <label class="form-label" for="conn-userName">Your name</label>
-                  <input type="text" id="conn-userName" class="input-box" placeholder="e.g. Alice" autocomplete="off">
-                  <div class="field-error" id="err-userName"></div>
-                </div>
-
-                <div class="form-group">
-                  <label class="form-label" for="conn-peerName">Teammate name</label>
-                  <input type="text" id="conn-peerName" class="input-box" placeholder="e.g. Bob" autocomplete="off">
-                  <div class="field-error" id="err-peerName"></div>
-                </div>
+              <div class="form-group">
+                <label class="form-label" for="conn-userName">Your name</label>
+                <input type="text" id="conn-userName" class="input-box" placeholder="e.g. Alice" autocomplete="off">
+                <div class="field-error" id="err-userName"></div>
               </div>
 
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label" for="conn-topic">Relay topic</label>
+                  <label class="form-label" for="conn-topic">Channel / Topic</label>
                   <input type="text" id="conn-topic" class="input-box" placeholder="e.g. duo-team-alpha" autocomplete="off">
                   <div class="field-error" id="err-topic"></div>
                 </div>
@@ -519,7 +574,7 @@
                 </div>
                 <div class="input-with-action">
                   <input type="password" id="conn-passphrase" class="input-box" placeholder="Leave empty to keep current passphrase" autocomplete="off">
-                  <button type="button" class="pass-toggle-btn" id="toggle-passphrase-btn" onclick="togglePassphraseVisibility()" aria-label="Toggle passphrase visibility" title="Show/hide passphrase" tabindex="0">
+                  <button type="button" class="pass-toggle-btn" id="toggle-passphrase-btn" onclick="toggleInputVisibility('conn-passphrase', 'pass-eye-icon')" aria-label="Toggle passphrase visibility" title="Show/hide passphrase" tabindex="0">
                     <span id="pass-eye-icon">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
@@ -537,7 +592,7 @@
                   <line x1="12" x2="12" y1="9" y2="13"/>
                   <line x1="12" x2="12.01" y1="17" y2="17"/>
                 </svg>
-                <span>Anyone who knows your topic can read status updates. Set the same passphrase on both PCs.</span>
+                <span>Using the legacy default passphrase. Set a shared passphrase across your team.</span>
               </div>
 
               <div class="form-actions">
@@ -550,21 +605,26 @@
                 <span class="test-result" id="test-conn-result"></span>
               </div>
               <div class="field-error" id="err-_form"></div>
-              <div class="section-note">Both PCs must use the same topic, server and passphrase.</div>
+              <div class="section-note">All teammates using the same channel, server, passphrase, and Claude account sync automatically.</div>
             </form>
           </div>
 
           <!-- About Pane -->
           <div class="settings-pane" id="pane-about" style="display: none;">
-            <div class="pane-title">System & diagnostics</div>
+            <div class="pane-title">System &amp; diagnostics</div>
             <div class="info-table">
               <div class="info-row">
                 <span class="info-key">Claude Code account</span>
                 <span class="info-val" id="info-account">-</span>
               </div>
-              <div class="field-hint" style="margin-top: -4px;">Must be signed into the same Anthropic account on both PCs.</div>
+              <div class="field-hint" style="margin-top: -4px;">Only teammates signed into this same Anthropic account appear on your dashboard.</div>
 
-              <div class="info-row" style="margin-top: 8px;">
+              <div class="info-row" style="margin-top: 4px;">
+                <span class="info-key">Teammates matched</span>
+                <span class="info-val mono" id="info-peers">0 online · 0 known</span>
+              </div>
+
+              <div class="info-row">
                 <span class="info-key">Config path</span>
                 <div class="info-val-group">
                   <span class="info-val mono" id="info-config-path">-</span>
@@ -574,8 +634,12 @@
 
               <div class="info-row">
                 <span class="info-key">Application version</span>
-                <span class="info-val mono" id="info-version">Claude-Duo 1.0.0</span>
+                <div class="info-val-group">
+                  <span class="info-val mono" id="info-version">Claude-Duo</span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="check-updates-btn" onclick="checkForUpdates()">Check for updates</button>
+                </div>
               </div>
+              <div class="field-hint" id="info-update-status" style="margin-top: -4px;"></div>
 
               <div class="info-row">
                 <span class="info-key">Relay status</span>

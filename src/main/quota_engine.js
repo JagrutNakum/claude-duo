@@ -1,4 +1,3 @@
-const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
@@ -57,10 +56,10 @@ function formatModelName(model) {
 }
 
 // Peer is considered online if we heard from it recently. Peers publish a heartbeat
-// at least every 10 minutes (see relay_client.js), so allow two missed heartbeats.
-const PEER_ONLINE_MS = 25 * 60 * 1000;
+// at least every 10 minutes (5m on WS relay), so allow missed heartbeats.
+const PEER_ONLINE_MS = 15 * 60 * 1000;
 // A peer that reported "active" but then went silent (sleep/crash) is shown idle after this.
-const PEER_ACTIVE_STALE_MS = 12 * 60 * 1000;
+const PEER_ACTIVE_STALE_MS = 6 * 60 * 1000;
 const ACTIVE_WINDOW_MS = 3 * 60 * 1000;
 
 const WINDOW_MS = 5 * 3600 * 1000;
@@ -77,16 +76,43 @@ function turnTokens(turn) {
   return (turn.inputTokens || 0) + (turn.outputTokens || 0) + (turn.cacheWriteTokens || 0);
 }
 
+// Largest-remainder integer allocation so rounded shares sum cleanly to `targetTotal`.
+function allocateIntegers(weights, targetTotal) {
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (sum <= 0 || targetTotal <= 0) return weights.map(() => 0);
+  const raw = weights.map(w => (w / sum) * targetTotal);
+  const floors = raw.map(v => Math.floor(v));
+  let remainder = Math.round(targetTotal - floors.reduce((a, b) => a + b, 0));
+  const order = raw
+    .map((v, i) => ({ i, frac: v - floors[i] }))
+    .sort((a, b) => b.frac - a.frac);
+  for (let k = 0; k < order.length && remainder > 0; k++) {
+    floors[order[k].i]++;
+    remainder--;
+  }
+  return floors;
+}
+
+function colorIndexForId(deviceId) {
+  let h = 0;
+  const s = String(deviceId || '');
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h) % 8;
+}
+
 class QuotaEngine {
-  constructor(localUserName, peerUserName) {
+  constructor(localUserName, localAccountHash = null) {
     this.localUserName = localUserName || 'You';
-    this.peerUserName = peerUserName || 'Teammate';
-    
-    // Official rate limits from Claude Code statusline
+    this.accountHash = localAccountHash || null;
+
+    // Official rate limits from Claude Code statusline / usage API
     this.officialFiveHour = {
       usedPercentage: 0,
       resetsAt: null,
-      source: null, // 'api' (live usage endpoint) | 'statusline' (this PC's Claude Code CLI) | 'cache' (~/.claude.json) | 'peer' | null (no reading yet)
+      source: null, // 'api' | 'statusline' | 'cache' | 'peer' | null
+      sourcePeerName: null,
       lastUpdated: null
     };
     this.officialSevenDay = {
@@ -94,22 +120,17 @@ class QuotaEngine {
       resetsAt: null
     };
 
-    // Attribution
+    // Local attribution & presence
     this.localRollingQ = 0;
-    this.peerRollingQ = 0;
-    this.localSharePct = 0;
-    this.peerSharePct = 0;
-
-    // Presence & Collision
+    this.localSharePct = null;
+    this.localQuotaPct = null;
     this.localActive = false;
-    this.peerActive = false;
     this.lastLocalPromptTime = 0;
-    this.lastPeerPromptTime = 0;
-    this.peerOnline = false;
-    this.lastPeerSeen = 0;
-    this.peerReportedActive = false;
 
-    // Reservation ("Take the Wheel"). setAt drives last-writer-wins merging between machines.
+    // Multi-peer map keyed by deviceId
+    this.peers = new Map();
+
+    // Reservation ("Request focus"). setAt drives last-writer-wins merging across machines.
     this.reservation = {
       holder: null,
       until: null,
@@ -118,19 +139,10 @@ class QuotaEngine {
 
     // Transcript tailing state
     this.claudeProjectsDir = path.join(os.homedir(), '.claude', 'projects');
-    this.processedLinesByFile = new Map();
-    this.localTurns = []; // Last 5 hours of local turns
-    this.localTurnsById = new Map(); // message.id -> turn (transcripts repeat a message once per content block)
+    this.localTurns = [];
+    this.localTurnsById = new Map();
 
-    // Official % split between connected PCs by their usage in the current window; null when it can't be split.
-    this.localQuotaPct = null;
-    this.peerQuotaPct = null;
-    this.unattributedQuotaPct = null;
-
-    this.officialHistory = []; // recent readings, for the account pace
-    this.peerWindow = null; // { resetsAt, q, tokens } reported by the peer
-    this.peerDaily = [];
-    this.peerHourly = [];
+    this.officialHistory = [];
     this.db = null;
     this.factsCache = null;
   }
@@ -138,6 +150,44 @@ class QuotaEngine {
   attachDb(db) {
     this.db = db;
     this.factsCache = null;
+  }
+
+  setUserName(localUserName) {
+    if (localUserName) this.localUserName = localUserName;
+  }
+
+  setAccountHash(accountHash) {
+    const next = accountHash || null;
+    if (next === this.accountHash) return false;
+    this.accountHash = next;
+    // Drop any peers that do not match the active account.
+    for (const [id, peer] of this.peers.entries()) {
+      if (!next || peer.accountHash !== next) {
+        this.peers.delete(id);
+      }
+    }
+    this.recalculateSplit();
+    return true;
+  }
+
+  resetPeers() {
+    this.peers.clear();
+    if (this.officialFiveHour.source === 'peer') {
+      this.officialFiveHour = { usedPercentage: 0, resetsAt: null, source: null, sourcePeerName: null, lastUpdated: null };
+    }
+    this.recalculateSplit();
+  }
+
+  markPeerOffline(deviceId, ts = Date.now()) {
+    const peer = this.peers.get(deviceId);
+    if (!peer) return false;
+    peer.serverOffline = true;
+    peer.reportedActive = false;
+    peer.active = false;
+    peer.online = false;
+    if (ts && ts > peer.lastSeen) peer.lastSeen = ts;
+    this.recalculateSplit();
+    return true;
   }
 
   _recordReading(ts, pct, resetsAt, source) {
@@ -177,7 +227,6 @@ class QuotaEngine {
     return { q, tokens };
   }
 
-  // Exact token facts from the database, cached briefly because the UI asks every few seconds.
   _facts(now) {
     const from = this._windowStart(now);
     if (this.factsCache && now - this.factsCache.at < FACTS_TTL_MS && this.factsCache.from === from) return this.factsCache.value;
@@ -209,13 +258,13 @@ class QuotaEngine {
     return value;
   }
 
-  // observedAt = when the data was true (cache: fetchedAtMs), not when we read it.
   updateOfficialLimits(statuslineData, observedAt = Date.now(), source = 'statusline') {
     if (!statuslineData || !statuslineData.rate_limits) return false;
     const rl = statuslineData.rate_limits;
     let changed = false;
     const readingAt = Math.min(observedAt || Date.now(), Date.now());
-    if (rl.five_hour && readingAt <= (this.officialFiveHour.lastUpdated || 0)) return false;
+    const newWindowMovedForward = rl.five_hour && rl.five_hour.resets_at && this.officialFiveHour.resetsAt && rl.five_hour.resets_at > this.officialFiveHour.resetsAt + 60;
+    if (rl.five_hour && !newWindowMovedForward && readingAt <= (this.officialFiveHour.lastUpdated || 0)) return false;
 
     if (rl.five_hour) {
       const newPct = Math.round(rl.five_hour.used_percentage || 0);
@@ -227,6 +276,7 @@ class QuotaEngine {
       }
       this.officialFiveHour.lastUpdated = readingAt;
       this.officialFiveHour.source = source;
+      this.officialFiveHour.sourcePeerName = null;
       this._recordReading(readingAt, newPct, newReset, source);
     }
 
@@ -241,7 +291,6 @@ class QuotaEngine {
     return changed;
   }
 
-  // Usage comes from transcripts only: the status line repeats the same context usage on every refresh.
   recordStatuslineTelemetry(data) {
     if (!data) return;
     if (data.model && typeof data.model === 'object' && data.model.display_name) {
@@ -249,33 +298,6 @@ class QuotaEngine {
     } else if (typeof data.model === 'string') {
       this.lastStatuslineModel = data.model;
     }
-  }
-
-  setNames(localUserName, peerUserName) {
-    if (peerUserName && peerUserName !== this.peerUserName) {
-      // A different teammate: forget the old one's presence and usage.
-      this.lastPeerSeen = 0;
-      this.peerReportedActive = false;
-      this.peerRollingQ = 0;
-      this.lastPeerPromptTime = 0;
-      this.peerWindow = null;
-    }
-    if (localUserName) this.localUserName = localUserName;
-    if (peerUserName) this.peerUserName = peerUserName;
-    this.recalculateSplit();
-  }
-
-  // Called when the relay channel changes: nothing heard on the old channel is trustworthy any more.
-  resetPeer() {
-    this.lastPeerSeen = 0;
-    this.peerReportedActive = false;
-    this.peerRollingQ = 0;
-    this.lastPeerPromptTime = 0;
-    this.peerWindow = null;
-    if (this.officialFiveHour.source === 'peer') {
-      this.officialFiveHour = { usedPercentage: 0, resetsAt: null, source: null, lastUpdated: null };
-    }
-    this.recalculateSplit();
   }
 
   recordLocalTurn(turn) {
@@ -306,56 +328,106 @@ class QuotaEngine {
     return q;
   }
 
-  // peerState is the peer's getStateSummary(): the peer describes itself under `local`.
-  // envelopeTs is the peer's send time, used for legacy peers that do not send setAt.
-  // Returns what changed so the caller can decide on notifications.
-  updatePeerState(peerState, envelopeTs) {
-    const result = { officialChanged: false, reservationChanged: false, prevReservation: { ...this.reservation } };
-    if (!peerState) return result;
-    const now = Date.now();
-    // Use the peer's send time: messages replayed from relay history must not look live.
-    // Capped at now in case the peer's clock runs ahead.
-    const sentAt = Math.min(envelopeTs || now, now);
-    if (sentAt > this.lastPeerSeen) this.lastPeerSeen = sentAt;
-
+  // Accepts an encrypted relay envelope { sender, deviceId, accountHash, state, ts }.
+  // Only peers signed into the same Claude account (matching accountHash) are accepted.
+  updatePeerState(envelope, meta = {}) {
+    const result = {
+      officialChanged: false,
+      reservationChanged: false,
+      prevReservation: { ...this.reservation },
+      ignoredAccountMismatch: false
+    };
+    if (!envelope || !envelope.state) return result;
+    const peerState = envelope.state;
     const pl = peerState.local || {};
-    this.peerReportedActive = Boolean(pl.active);
-    if (typeof pl.rollingQ === 'number') {
-      this.peerRollingQ = pl.rollingQ;
+    const peerName = envelope.sender || pl.name || 'Teammate';
+    const deviceId = envelope.deviceId || peerName;
+    const peerAccountHash = envelope.accountHash || peerState.accountHash || null;
+
+    if (!this.accountHash || !peerAccountHash || peerAccountHash !== this.accountHash) {
+      this.peers.delete(deviceId);
+      result.ignoredAccountMismatch = true;
+      this.recalculateSplit();
+      return result;
     }
-    if (pl.model) {
-      this.peerModel = pl.model;
+
+    const now = Date.now();
+    const sentAt = Math.min(envelope.ts || now, now);
+    let peer = this.peers.get(deviceId);
+    if (!peer) {
+      peer = {
+        deviceId,
+        name: peerName,
+        accountHash: peerAccountHash,
+        colorIndex: colorIndexForId(deviceId),
+        lastSeen: 0,
+        serverOffline: false,
+        online: false,
+        reportedActive: false,
+        active: false,
+        rollingQ: 0,
+        model: null,
+        effort: null,
+        lastPromptTime: 0,
+        window: null,
+        daily: [],
+        hourly: [],
+        sharePct: null,
+        quotaPct: null
+      };
+      this.peers.set(deviceId, peer);
     }
+
+    peer.name = peerName;
+    peer.accountHash = peerAccountHash;
+
+    const isOfflineMsg = Boolean(peerState.offline) || meta.online === false;
+    if (isOfflineMsg) {
+      peer.serverOffline = true;
+      peer.reportedActive = false;
+    } else {
+      peer.serverOffline = false;
+      if (sentAt > peer.lastSeen) peer.lastSeen = sentAt;
+      peer.reportedActive = Boolean(pl.active);
+    }
+
+    if (typeof pl.rollingQ === 'number') peer.rollingQ = pl.rollingQ;
+    if (pl.model) peer.model = pl.model;
+    if (pl.effort !== undefined) peer.effort = pl.effort;
+
     const peerTime = pl.lastActiveTime || pl.lastPromptTime;
-    if (typeof peerTime === 'number' && peerTime > this.lastPeerPromptTime) {
-      this.lastPeerPromptTime = peerTime;
+    if (typeof peerTime === 'number' && peerTime > peer.lastPromptTime) {
+      peer.lastPromptTime = peerTime;
     }
     if (pl.window && typeof pl.window.q === 'number') {
-      this.peerWindow = { resetsAt: pl.window.resetsAt || null, q: pl.window.q, tokens: typeof pl.window.tokens === 'number' ? pl.window.tokens : null };
+      peer.window = {
+        resetsAt: pl.window.resetsAt || null,
+        q: pl.window.q,
+        tokens: typeof pl.window.tokens === 'number' ? pl.window.tokens : null
+      };
     }
+
     if (peerState.heatmap) {
       if (Array.isArray(peerState.heatmap.daily)) {
-        this.peerDaily = peerState.heatmap.daily;
-        if (this.db && this.peerUserName) {
+        peer.daily = peerState.heatmap.daily;
+        if (this.db) {
           try {
-            for (const d of this.peerDaily) {
-              this.db.upsertPeerDaily(this.peerUserName, d.day, d.turns, d.tokens, d.output);
+            for (const d of peer.daily) {
+              this.db.upsertPeerDailyV2(deviceId, peerName, peerAccountHash, d.day, d.turns, d.tokens, d.output);
             }
           } catch (e) {}
         }
       }
       if (Array.isArray(peerState.heatmap.hourly)) {
-        this.peerHourly = peerState.heatmap.hourly;
+        peer.hourly = peerState.heatmap.hourly;
       }
     }
 
-    // The 5-hour limit is account-wide. Adopt the peer's reading when it is newer than ours,
-    // so this machine stays current while only the peer is using Claude Code.
-    // A real reading always carries a reset time in the future; anything else (test data, a window
-    // that already rolled over) is ignored rather than shown as if it were live.
-    const peerUpdatedAt = peerState.fiveHourUpdatedAt || 0;
+    // Adopt the peer's official reading when newer than ours.
+    const rawPeerUpdatedAt = peerState.fiveHourUpdatedAt || 0;
     const peerResetsAt = peerState.fiveHourResetsAt || 0;
-    const peerReadingValid = peerResetsAt * 1000 > now && peerUpdatedAt > 0 && peerUpdatedAt <= now + 60000;
+    const peerReadingValid = peerResetsAt * 1000 > now && rawPeerUpdatedAt > 0 && rawPeerUpdatedAt <= now + 60000;
+    const peerUpdatedAt = Math.min(rawPeerUpdatedAt, now);
     if (peerReadingValid && !peerState.fiveHourIsEstimated && peerUpdatedAt > (this.officialFiveHour.lastUpdated || 0) && typeof peerState.fiveHourUsedPct === 'number') {
       if (peerState.fiveHourUsedPct !== this.officialFiveHour.usedPercentage || (peerState.fiveHourResetsAt || null) !== this.officialFiveHour.resetsAt) {
         result.officialChanged = true;
@@ -364,6 +436,7 @@ class QuotaEngine {
       this.officialFiveHour.resetsAt = peerState.fiveHourResetsAt || null;
       this.officialFiveHour.lastUpdated = peerUpdatedAt;
       this.officialFiveHour.source = 'peer';
+      this.officialFiveHour.sourcePeerName = peerName;
       this._recordReading(peerUpdatedAt, peerState.fiveHourUsedPct, peerState.fiveHourResetsAt, 'peer');
       if (typeof peerState.sevenDayUsedPct === 'number') {
         this.officialSevenDay.usedPercentage = peerState.sevenDayUsedPct;
@@ -374,16 +447,11 @@ class QuotaEngine {
     if (r) {
       let adopt = null;
       if (typeof r.setAt === 'number') {
-        // Last writer wins: a peer echoing an older view never overrides a newer local action.
         if (r.setAt > (this.reservation.setAt || 0)) adopt = { holder: r.holder || null, until: r.until || null, setAt: r.setAt };
       } else if (r.holder && r.until > now) {
-        // Legacy peer (no setAt): accept an active reservation it announces.
         if (r.holder !== this.reservation.holder || r.until !== this.reservation.until) {
-          adopt = { holder: r.holder, until: r.until, setAt: envelopeTs || now };
+          adopt = { holder: r.holder, until: r.until, setAt: envelope.ts || now };
         }
-      } else if (!r.holder && this.reservation.holder && this.reservation.holder === this.peerUserName) {
-        // Legacy peer released its own reservation.
-        adopt = { holder: null, until: null, setAt: envelopeTs || now };
       }
       if (adopt) {
         result.reservationChanged = adopt.holder !== this.reservation.holder || adopt.until !== this.reservation.until;
@@ -397,43 +465,52 @@ class QuotaEngine {
 
   recalculateSplit() {
     const now = Date.now();
-    const cutoff = now - (5 * 3600 * 1000); // 5 hour window
-    
-    // Prune local turns older than 5 hours
+    const cutoff = now - WINDOW_MS;
+
     this.localTurns = this.localTurns.filter(t => {
       if (t.ts >= cutoff) return true;
       if (t.id) this.localTurnsById.delete(t.id);
       return false;
     });
     this.localRollingQ = this.localTurns.reduce((acc, t) => acc + t.q, 0);
-
-    // Active state decay (idle after 3 minutes)
     this.localActive = (now - this.lastLocalPromptTime) < ACTIVE_WINDOW_MS;
-    this.peerOnline = this.lastPeerSeen > 0 && (now - this.lastPeerSeen) < PEER_ONLINE_MS;
-    this.peerActive = this.peerOnline && this.peerReportedActive && (now - this.lastPeerSeen) < PEER_ACTIVE_STALE_MS;
 
-    // Clean up expired reservation (both machines expire it on their own; setAt is kept)
+    for (const peer of this.peers.values()) {
+      peer.online = !peer.serverOffline && peer.lastSeen > 0 && (now - peer.lastSeen) < PEER_ONLINE_MS;
+      peer.active = peer.online && peer.reportedActive && (now - peer.lastSeen) < PEER_ACTIVE_STALE_MS;
+      peer.sharePct = null;
+      peer.quotaPct = null;
+    }
+
     if (this.reservation.until && now > this.reservation.until) {
       this.reservation = { holder: null, until: null, setAt: this.reservation.setAt || 0 };
     }
 
-    // The server only knows the account total. Split it only when the peer reports its usage for the
-    // same window; claude.ai and unconnected devices can't be seen, so they end up inside that split.
     const officialPct = Math.min(Math.max(this.officialFiveHour.usedPercentage || 0, 0), 100);
     const mine = this._windowUsage(this._windowStart(now)).q;
-    const peerQ = this.peerOnline && this.peerWindow && sameWindow(this.peerWindow.resetsAt, this.officialFiveHour.resetsAt) ? this.peerWindow.q : null;
-    if (officialPct > 0 && peerQ !== null && mine + peerQ > 0) {
-      this.localSharePct = Math.round(mine / (mine + peerQ) * 100);
-      this.peerSharePct = 100 - this.localSharePct;
-      this.localQuotaPct = Math.round(officialPct * mine / (mine + peerQ));
-      this.peerQuotaPct = officialPct - this.localQuotaPct;
+    const resetsAt = this.officialFiveHour.resetsAt;
+    const peersInWindow = [];
+    for (const peer of this.peers.values()) {
+      if (peer.window && sameWindow(peer.window.resetsAt, resetsAt) && (peer.online || peer.window.q > 0)) {
+        peersInWindow.push(peer);
+      }
+    }
+
+    const totalQ = mine + peersInWindow.reduce((sum, p) => sum + (p.window.q || 0), 0);
+    if (officialPct > 0 && peersInWindow.length > 0 && totalQ > 0) {
+      const weights = [mine, ...peersInWindow.map(p => p.window.q || 0)];
+      const shares = allocateIntegers(weights, 100);
+      const quotas = allocateIntegers(weights, officialPct);
+      this.localSharePct = shares[0];
+      this.localQuotaPct = quotas[0];
+      for (let i = 0; i < peersInWindow.length; i++) {
+        peersInWindow[i].sharePct = shares[i + 1];
+        peersInWindow[i].quotaPct = quotas[i + 1];
+      }
     } else {
       this.localSharePct = null;
-      this.peerSharePct = null;
       this.localQuotaPct = null;
-      this.peerQuotaPct = null;
     }
-    this.unattributedQuotaPct = null;
   }
 
   reservePriority(userName, durationMinutes = 20) {
@@ -459,46 +536,94 @@ class QuotaEngine {
     return this.releasePriority();
   }
 
+  _sortedPeers(resetsAt) {
+    return [...this.peers.values()].sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      const aq = a.window && sameWindow(a.window.resetsAt, resetsAt) ? a.window.q : a.rollingQ;
+      const bq = b.window && sameWindow(b.window.resetsAt, resetsAt) ? b.window.q : b.rollingQ;
+      if (bq !== aq) return bq - aq;
+      if (b.lastSeen !== a.lastSeen) return b.lastSeen - a.lastSeen;
+      return a.name.localeCompare(b.name);
+    });
+  }
+
   getStateSummary() {
     this.recalculateSplit();
-    const isCollision = this.localActive && this.peerActive;
-    // Only a reading whose window has not rolled over yet counts. After resetsAt the old
-    // percentage is meaningless, so the UI shows "no reading yet" until a new one arrives.
-    const hasOfficialReading = Boolean(this.officialFiveHour.source && this.officialFiveHour.resetsAt && this.officialFiveHour.resetsAt * 1000 > Date.now());
-    const hasReading = hasOfficialReading;
-    const isEstimated = false;
+    const now = Date.now();
+    const hasOfficialReading = Boolean(this.officialFiveHour.source && this.officialFiveHour.resetsAt && this.officialFiveHour.resetsAt * 1000 > now);
     const fiveHourUsedPct = this.officialFiveHour.usedPercentage;
     const fiveHourResetsAt = this.officialFiveHour.resetsAt;
     const fiveHourSource = hasOfficialReading ? this.officialFiveHour.source : null;
 
     const latestTurn = this.localTurns.length > 0 ? this.localTurns[this.localTurns.length - 1] : null;
     const localModel = latestTurn ? formatModelName(latestTurn.model) : null;
-    const now = Date.now();
     const facts = this._facts(now);
     const usage = this._windowUsage(this._windowStart(now));
     const thirtyDaysAgo = now - 30 * DAY_MS;
     const thirtyDaysAgoStr = new Date(thirtyDaysAgo).toISOString().slice(0, 10);
-    const peerDailyFromDb = (this.db && this.peerUserName) ? this.db.peerDailyUsage(this.peerUserName, thirtyDaysAgoStr) : [];
-    const peerDailyList = peerDailyFromDb.length > 0 ? peerDailyFromDb : (this.peerDaily || []);
+
+    const sortedPeers = this._sortedPeers(this.officialFiveHour.resetsAt);
+    const onlinePeers = sortedPeers.filter(p => p.online);
+    const activePeers = sortedPeers.filter(p => p.active);
+    const isCollision = this.localActive && activePeers.length > 0;
+
+    // Combine persisted peer daily history with live in-memory peer updates for the 30-day chart.
+    const peerHeatmapMap = new Map();
+    if (this.db && this.accountHash) {
+      try {
+        for (const row of this.db.allPeerDaily(this.accountHash, thirtyDaysAgoStr)) {
+          let entry = peerHeatmapMap.get(row.deviceId);
+          if (!entry) {
+            entry = { deviceId: row.deviceId, name: row.name, colorIndex: colorIndexForId(row.deviceId), dailyMap: new Map(), hourly: [] };
+            peerHeatmapMap.set(row.deviceId, entry);
+          }
+          entry.name = row.name;
+          entry.dailyMap.set(row.day, { day: row.day, turns: row.turns, tokens: row.tokens, output: row.output });
+        }
+      } catch (e) {}
+    }
+    for (const p of sortedPeers) {
+      let entry = peerHeatmapMap.get(p.deviceId);
+      if (!entry) {
+        entry = { deviceId: p.deviceId, name: p.name, colorIndex: p.colorIndex, dailyMap: new Map(), hourly: [] };
+        peerHeatmapMap.set(p.deviceId, entry);
+      }
+      entry.name = p.name;
+      for (const d of (p.daily || [])) {
+        entry.dailyMap.set(d.day, d);
+      }
+      entry.hourly = p.hourly || [];
+    }
+
+    const peerList = sortedPeers.map(p => ({
+      deviceId: p.deviceId,
+      name: p.name,
+      colorIndex: p.colorIndex,
+      active: p.active,
+      online: p.online,
+      sharePct: p.sharePct,
+      quotaPct: p.quotaPct,
+      rollingQ: Math.round(p.rollingQ),
+      tokens5h: p.window ? p.window.tokens : null,
+      model: p.model || null,
+      effort: p.effort || null,
+      lastActiveTime: p.lastPromptTime || null,
+      lastSeen: p.lastSeen || null
+    }));
 
     return {
       fiveHourUsedPct,
       fiveHourResetsAt,
-      fiveHourUpdatedAt: isEstimated ? (this.lastLocalPromptTime || Date.now()) : this.officialFiveHour.lastUpdated,
-      fiveHourHasReading: hasReading,
-      fiveHourIsEstimated: isEstimated,
+      fiveHourUpdatedAt: this.officialFiveHour.lastUpdated,
+      fiveHourHasReading: hasOfficialReading,
+      fiveHourIsEstimated: false,
       fiveHourSource,
+      fiveHourSourceName: this.officialFiveHour.sourcePeerName || null,
       sevenDayUsedPct: this.officialSevenDay.usedPercentage,
-      fiveHourPace: hasReading ? this._pace(now) : null,
+      fiveHourPace: hasOfficialReading ? this._pace(now) : null,
       canSplit: this.localQuotaPct !== null,
-      reconciliation: {
-        officialPct: fiveHourUsedPct,
-        youPct: this.localQuotaPct,
-        peerPct: this.peerQuotaPct,
-        unattributedPct: this.unattributedQuotaPct,
-        hasReading,
-        isEstimated
-      },
+      accountMatched: Boolean(this.accountHash),
       local: {
         name: this.localUserName,
         active: this.localActive,
@@ -510,10 +635,15 @@ class QuotaEngine {
         model: localModel,
         effort: latestTurn ? latestTurn.effort : null,
         thinking: latestTurn ? latestTurn.thinking : null,
-        severity: null,
         lastActiveTime: this.lastLocalPromptTime || null,
         lastPromptTime: this.lastLocalPromptTime || null
       },
+      peers: peerList,
+      onlineCount: onlinePeers.length,
+      activeCount: activePeers.length,
+      totalPeers: sortedPeers.length,
+      activePeerNames: activePeers.map(p => p.name),
+      isCollision,
       window: facts.window,
       sessions: facts.sessions,
       byModel: facts.byModel,
@@ -523,26 +653,14 @@ class QuotaEngine {
           daily: this.db ? this.db.dailyUsage(thirtyDaysAgo, now) : [],
           hourly: this.db ? this.db.hourlyUsage(now - 24 * 3600 * 1000, now) : []
         },
-        peer: {
-          daily: peerDailyList,
-          hourly: this.peerHourly || []
-        }
+        peers: [...peerHeatmapMap.values()].map(e => ({
+          deviceId: e.deviceId,
+          name: e.name,
+          colorIndex: e.colorIndex,
+          daily: [...e.dailyMap.values()],
+          hourly: e.hourly
+        }))
       },
-      peer: {
-        name: this.peerUserName,
-        active: this.peerActive,
-        online: this.peerOnline,
-        sharePct: this.peerSharePct,
-        quotaPct: this.peerQuotaPct,
-        rollingQ: Math.round(this.peerRollingQ),
-        tokens5h: this.peerWindow ? this.peerWindow.tokens : null,
-        model: this.peerModel || null,
-        severity: null,
-        lastActiveTime: this.lastPeerPromptTime || null,
-        lastPromptTime: this.lastPeerPromptTime || null
-      },
-      unattributedQuotaPct: this.unattributedQuotaPct,
-      isCollision,
       reservation: { ...this.reservation }
     };
   }

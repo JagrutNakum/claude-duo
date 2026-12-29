@@ -3,7 +3,7 @@ import { DurableObject } from 'cloudflare:workers';
 const ROOM_PATH = /^\/v1\/rooms\/([a-f0-9]{64})$/;
 const DEVICE_ID = /^[\w.-]{1,64}$/;
 const MAX_MESSAGE_CHARS = 32 * 1024;
-const MAX_SOCKETS_PER_ROOM = 8;
+const MAX_SOCKETS_PER_ROOM = 64;
 const RATE_WINDOW_MS = 10 * 1000;
 const RATE_MAX_MESSAGES = 30;
 const STATE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -26,7 +26,10 @@ export default {
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS states (device TEXT PRIMARY KEY, env TEXT NOT NULL, ts INTEGER NOT NULL)');
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS states (device TEXT PRIMARY KEY, env TEXT NOT NULL, ts INTEGER NOT NULL, online INTEGER NOT NULL DEFAULT 1)');
+    try {
+      ctx.storage.sql.exec('ALTER TABLE states ADD COLUMN online INTEGER NOT NULL DEFAULT 1');
+    } catch (e) {}
     // Answered without waking the object, so keepalives cost no duration.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
@@ -44,10 +47,27 @@ export class Room extends DurableObject {
     server.serializeAttachment({ device, windowStart: 0, count: 0 });
 
     this.ctx.storage.sql.exec('DELETE FROM states WHERE ts < ?', Date.now() - STATE_TTL_MS);
-    const states = this.ctx.storage.sql.exec('SELECT device, env FROM states WHERE device != ?', device).toArray();
+    const states = this.ctx.storage.sql.exec('SELECT device, env, online FROM states WHERE device != ?', device).toArray();
     server.send(JSON.stringify({ t: 'snapshot', states }));
 
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  _broadcast(payload, excludeWs) {
+    const out = JSON.stringify(payload);
+    for (const peer of this.ctx.getWebSockets()) {
+      if (peer === excludeWs) continue;
+      try { peer.send(out); } catch (e) {}
+    }
+  }
+
+  _markOfflineIfLastSocket(ws) {
+    const a = ws.deserializeAttachment();
+    if (!a || !a.device) return;
+    const stillOpen = this.ctx.getWebSockets(a.device).some(s => s !== ws && s.readyState === WebSocket.OPEN);
+    if (stillOpen) return;
+    this.ctx.storage.sql.exec('UPDATE states SET online = 0 WHERE device = ?', a.device);
+    this._broadcast({ t: 'leave', device: a.device, ts: Date.now() }, ws);
   }
 
   async webSocketMessage(ws, message) {
@@ -67,22 +87,37 @@ export class Room extends DurableObject {
 
     let msg;
     try { msg = JSON.parse(message); } catch (e) { return; }
-    if (!msg || msg.t !== 'state' || typeof msg.env !== 'string') return;
+    if (!msg) return;
+
+    if (msg.t === 'leave') {
+      if (typeof msg.env === 'string') {
+        this.ctx.storage.sql.exec(
+          'INSERT INTO states (device, env, ts, online) VALUES (?, ?, ?, 0) ON CONFLICT(device) DO UPDATE SET env = excluded.env, ts = excluded.ts, online = 0',
+          a.device, msg.env, now
+        );
+        this._broadcast({ t: 'state', device: a.device, env: msg.env, online: 0 }, ws);
+      } else {
+        this.ctx.storage.sql.exec('UPDATE states SET online = 0 WHERE device = ?', a.device);
+      }
+      this._broadcast({ t: 'leave', device: a.device, ts: now }, ws);
+      return;
+    }
+
+    if (msg.t !== 'state' || typeof msg.env !== 'string') return;
 
     this.ctx.storage.sql.exec(
-      'INSERT INTO states (device, env, ts) VALUES (?, ?, ?) ON CONFLICT(device) DO UPDATE SET env = excluded.env, ts = excluded.ts',
+      'INSERT INTO states (device, env, ts, online) VALUES (?, ?, ?, 1) ON CONFLICT(device) DO UPDATE SET env = excluded.env, ts = excluded.ts, online = 1',
       a.device, msg.env, now
     );
-    const out = JSON.stringify({ t: 'state', device: a.device, env: msg.env });
-    for (const peer of this.ctx.getWebSockets()) {
-      if (peer === ws) continue;
-      try { peer.send(out); } catch (e) {}
-    }
+    this._broadcast({ t: 'state', device: a.device, env: msg.env, online: 1 }, ws);
   }
 
   async webSocketClose(ws, code) {
+    this._markOfflineIfLastSocket(ws);
     try { ws.close(code === 1005 || code === 1006 ? 1000 : code, 'Closed'); } catch (e) {}
   }
 
-  async webSocketError() {}
+  async webSocketError(ws) {
+    this._markOfflineIfLastSocket(ws);
+  }
 }

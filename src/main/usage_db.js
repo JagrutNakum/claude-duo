@@ -45,6 +45,17 @@ CREATE TABLE IF NOT EXISTS peer_daily (
   output INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (peer_name, day)
 );
+CREATE TABLE IF NOT EXISTS peer_daily_v2 (
+  device_id TEXT NOT NULL,
+  peer_name TEXT NOT NULL,
+  account_hash TEXT NOT NULL DEFAULT '',
+  day TEXT NOT NULL,
+  turns INTEGER NOT NULL DEFAULT 0,
+  tokens INTEGER NOT NULL DEFAULT 0,
+  output INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (device_id, day)
+);
+CREATE INDEX IF NOT EXISTS peer_daily_v2_acct ON peer_daily_v2(account_hash, day);
 `;
 
 const SUMS = `COUNT(*) AS turns, COALESCE(SUM(input),0) AS input, COALESCE(SUM(output),0) AS output,
@@ -93,7 +104,12 @@ class UsageDb {
         GROUP BY slot ORDER BY slot ASC`),
       upsertPeerDaily: s(`INSERT INTO peer_daily (peer_name, day, turns, tokens, output) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(peer_name, day) DO UPDATE SET turns = excluded.turns, tokens = excluded.tokens, output = excluded.output`),
-      peerDailyUsage: s(`SELECT day, turns, tokens, output FROM peer_daily WHERE peer_name = ? AND day >= ? ORDER BY day ASC`)
+      peerDailyUsage: s(`SELECT day, turns, tokens, output FROM peer_daily WHERE peer_name = ? AND day >= ? ORDER BY day ASC`),
+      upsertPeerDailyV2: s(`INSERT INTO peer_daily_v2 (device_id, peer_name, account_hash, day, turns, tokens, output) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, day) DO UPDATE SET peer_name = excluded.peer_name, account_hash = excluded.account_hash,
+          turns = excluded.turns, tokens = excluded.tokens, output = excluded.output`),
+      allPeerDailyV2: s(`SELECT device_id AS deviceId, peer_name AS name, day, turns, tokens, output
+        FROM peer_daily_v2 WHERE account_hash = ? AND day >= ? ORDER BY day ASC`)
     };
   }
 
@@ -155,6 +171,17 @@ class UsageDb {
   peerDailyUsage(peerName, fromDay) {
     if (!peerName) return [];
     return this.q.peerDailyUsage.all(peerName, fromDay || '').map(r => ({ ...r }));
+  }
+
+  upsertPeerDailyV2(deviceId, peerName, accountHash, day, turns, tokens, output) {
+    if (deviceId && peerName && accountHash && day) {
+      this.q.upsertPeerDailyV2.run(deviceId, peerName, accountHash, day, turns || 0, tokens || 0, output || 0);
+    }
+  }
+
+  allPeerDaily(accountHash, fromDay) {
+    if (!accountHash) return [];
+    return this.q.allPeerDailyV2.all(accountHash, fromDay || '').map(r => ({ ...r }));
   }
 
   transaction(fn) {
