@@ -24,7 +24,22 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Build and Publish Installer
+      - name: Build Installer
+        run: npx --yes electron-builder --win nsis --publish never
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win nsis --publish always
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $files = @(
+            "dist-installer/Claude-Duo-Setup-$ver.exe",
+            "dist-installer/Claude-Duo-Setup-$ver.exe.blockmap",
+            "dist-installer/latest.yml"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "Missing build artifact: $f" }
+          }
+          gh release create $tag @files --title $ver --notes ""
